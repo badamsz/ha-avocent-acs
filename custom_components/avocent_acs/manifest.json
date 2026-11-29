@@ -1,13 +1,24 @@
 {
   "domain": "avocent_acs",
   "name": "Avocent ACS 6000",
-  "codeowners": ["@badamsz"],
+  "categories": [
+    "computers_network.monitoring",
+    "plugs_switches"
+  ],
+  "codeowners": [
+    "@badamsz"
+  ],
   "config_flow": true,
   "documentation": "https://github.com/badamsz/ha-avocent-acs",
   "integration_type": "hub",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/badamsz/ha-avocent-acs/issues",
-  "loggers": ["custom_components.avocent_acs", "asyncssh"],
-  "requirements": ["asyncssh>=2.17.0"],
-  "version": "0.1.0"
+  "loggers": [
+    "custom_components.avocent_acs",
+    "asyncssh"
+  ],
+  "requirements": [
+    "asyncssh>=2.17.0"
+  ],
+  "version": "0.1.1"
 }
