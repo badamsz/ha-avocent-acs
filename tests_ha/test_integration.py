@@ -158,7 +158,10 @@ async def test_real_39_firmware_as_root(hass: HomeAssistant, fake_acs):
     sw = st("0520999999_pdu_PDU_A_outlet_6")
     assert sw.state == STATE_ON
     assert sw.attributes["friendly_name"] == "PDU_A Outlet 6 (UDM_Pro)"
-    assert "0520999999_pdu_PDU_A_outlet_6_lock" not in ids  # PM10i reports no lock column
+    assert "0520999999_pdu_PDU_A_outlet_6_lock" not in ids
+    # ACS auto-generated names (22-4f-6eP1_1_9) fall back to the outlet number
+    assert st("0520999999_pdu_PDU_A_outlet_9").attributes["friendly_name"] == "PDU_A Outlet 9"
+    assert st("0520999999_pdu_PDU_A_outlet_10").attributes["friendly_name"] == "PDU_A Outlet 10"  # PM10i reports no lock column
 
     # Ports: PDUs in /access must not leak into serial ports
     assert reg.async_get(ids["0520999999_port_1"]).disabled_by is not None  # power port

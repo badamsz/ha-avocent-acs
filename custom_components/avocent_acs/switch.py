@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
@@ -15,6 +16,9 @@ from .coordinator import AcsConfigEntry, AcsCoordinator
 from .entity import AcsPduEntity
 
 PARALLEL_UPDATES = 1
+
+# ACS auto-generated outlet names: <MAC tail>P<port>_<chain>_<outlet>, e.g. 22-4f-6eP1_1_9
+AUTO_OUTLET_NAME_RE = re.compile(r"^[0-9a-f]{2}(?:-[0-9a-f]{2}){1,5}p\d+_\d+_\d+$", re.IGNORECASE)
 
 
 async def async_setup_entry(
@@ -46,6 +50,8 @@ class _OutletBase(AcsPduEntity):
     def _label(self) -> str:
         outlet = self.coordinator.data.pdus[self.pdu_id]["outlets"][self.number]
         name = outlet.get("name") or ""
+        if AUTO_OUTLET_NAME_RE.match(name):
+            return f"Outlet {self.number}"
         # Cyclades/Avocent PDUs append "_<n>" to outlet names (USW-AGG_2); drop it.
         suffix = f"_{self.number}"
         if name.endswith(suffix) and len(name) > len(suffix):
