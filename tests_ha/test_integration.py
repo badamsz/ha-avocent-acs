@@ -1,7 +1,7 @@
 """End-to-end: HA config flow + entities against the fake ACS over real SSH."""
 
 import pytest
-from pytest_socket import enable_socket, socket_allow_hosts
+from pytest_socket import socket_allow_hosts
 from homeassistant import config_entries
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
