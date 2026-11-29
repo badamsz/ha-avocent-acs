@@ -21,6 +21,7 @@ import re
 from typing import Any
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-Za-z0-9]|\r")
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 SEPARATOR_RE = re.compile(r"^\s*=+(\s+=+)*\s*$")
 UPTIME_PART_RE = re.compile(
     r"(\d+)\s*(day|hour|hr|minute|min|second|sec)s?", re.IGNORECASE
@@ -37,7 +38,9 @@ def strip_ansi(text: str) -> str:
             text = text.replace("\x08", "")
             break
         text = new
-    return ANSI_RE.sub("", text)
+    text = ANSI_RE.sub("", text)
+    # Bell (\x07) and other stray control characters (keep \n and \t).
+    return CONTROL_RE.sub("", text)
 
 
 def normalize_key(key: str) -> str:

@@ -21,6 +21,8 @@ from . import parsers
 _LOGGER = logging.getLogger(__name__)
 
 CLI_PROMPT_RE = re.compile(r"cli->\s*$")
+# "--:- information cli->", "**:- / cli->", "--:#- [hosts] cli->" -> leaf name
+PROMPT_LEAF_RE = re.compile(r"[-*]{2}:[#-]?-?\s+(?:\[[^\]]*\]\s+)?(\S+)\s+cli->\s*$")
 SHELL_PROMPT_RE = re.compile(r"[$#]\s*$")
 # Other CLIs that ship on the box (e.g. /usr/bin/CLI prints "cli>"), which
 # don't speak the documented cd/show syntax.
@@ -124,6 +126,7 @@ class AcsClient:
         self._lock = asyncio.Lock()
         self._cwd: str | None = None
         self._local_ip: str | None = None
+        self._last_prompt: str = ""
 
     # ------------------------------------------------------------------ connect
 
@@ -174,6 +177,7 @@ class AcsClient:
             banner = await self._read_until_prompt(allow_shell=True)
             if not CLI_PROMPT_RE.search(_last_line(banner)):
                 await self._start_cli_from_shell(banner)
+            await self._settle()
         except AcsConnectionError:
             await self.close()
             raise
@@ -184,6 +188,26 @@ class AcsClient:
             ) from err
         self._cwd = "/"
         return seen
+
+    async def _settle(self) -> None:
+        """Let the CLI finish starting up, then sync on a fresh prompt.
+
+        Right after login the CLI can print a second prompt or ring the bell,
+        and keystrokes sent too early may be dropped. Wait for output to go
+        quiet, then send an empty line and wait for the prompt it produces.
+        """
+        assert self._proc is not None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
+        while loop.time() < deadline:
+            try:
+                more = await asyncio.wait_for(self._proc.stdout.read(65536), 0.7)
+            except asyncio.TimeoutError:
+                break
+            if not more:
+                raise AcsConnectionError("Session closed by ACS")
+        self._proc.stdin.write("\n")
+        await self._read_until_prompt()
 
     async def _start_cli_from_shell(self, banner: str) -> None:
         """Logged in to a Linux shell (e.g. root): launch the ACS CLI."""
@@ -242,8 +266,16 @@ class AcsClient:
         return self._conn is not None and self._proc is not None
 
     async def _read_until_prompt(
-        self, allow_shell: bool = False, allow_other_cli: bool = False
+        self,
+        allow_shell: bool = False,
+        allow_other_cli: bool = False,
+        echo: str | None = None,
     ) -> str:
+        """Read until a CLI prompt.
+
+        With ``echo``, only a prompt that comes after the echoed command counts,
+        so a stray earlier prompt can't be mistaken for this command's end.
+        """
         assert self._proc is not None
         buf = ""
         loop = asyncio.get_running_loop()
@@ -270,6 +302,23 @@ class AcsClient:
             clean = parsers.strip_ansi(buf)
             last = clean.rstrip(" ").split("\n")[-1]
             if CLI_PROMPT_RE.search(last):
+                if echo and echo not in clean:
+                    # Prompt without our echo yet: a stale prompt. Allow a short
+                    # grace period for the echo before accepting it anyway.
+                    try:
+                        more = await asyncio.wait_for(self._proc.stdout.read(65536), 1.0)
+                    except asyncio.TimeoutError:
+                        return clean
+                    if not more:
+                        raise AcsConnectionError("Session closed by ACS")
+                    buf += more
+                    continue
+                if echo:
+                    idx = clean.find(echo)
+                    tail = clean[idx + len(echo):]
+                    if not CLI_PROMPT_RE.search(tail.rstrip(" ").split("\n")[-1]) or "cli->" not in tail:
+                        continue
+                    return clean[idx:]
                 return clean
             if allow_other_cli and OTHER_CLI_PROMPT_RE.search(last):
                 return clean
@@ -294,23 +343,38 @@ class AcsClient:
     async def run(self, command: str) -> str:
         """Run one CLI command and return its output (echo and prompt removed)."""
         async with self._lock:
-            return await self._run_locked(command)
+            return await self._with_retry(lambda: self._run_locked(command))
 
-    async def _run_locked(self, command: str, *, _retry: bool = True) -> str:
+    async def _with_retry(self, op):
+        """Run ``op``; if the session broke, reconnect once and run it again.
+
+        ``op`` must redo any ``cd`` it relies on, since a reconnect lands at /.
+        """
+        try:
+            if not self.connected:
+                await self.connect()
+            return await op()
+        except (AcsConnectionError, asyncssh.Error, OSError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("CLI operation failed (%s); reconnecting", err)
+            await self.close()
+            try:
+                await self.connect()
+                return await op()
+            except (AcsConnectionError, asyncssh.Error, OSError, asyncio.TimeoutError) as err2:
+                await self.close()
+                raise AcsConnectionError(str(err2) or type(err2).__name__) from err2
+
+    async def _run_locked(self, command: str) -> str:
         if not self.connected:
             await self.connect()
         assert self._proc is not None
+        self._proc.stdin.write(command + "\n")
         try:
-            self._proc.stdin.write(command + "\n")
-            out = await self._read_until_prompt()
-        except (AcsConnectionError, asyncssh.Error, OSError, asyncio.TimeoutError) as err:
-            await self.close()
-            if _retry:
-                _LOGGER.debug("Command %r failed (%s); reconnecting", command, err)
-                await self.connect()
-                return await self._run_locked(command, _retry=False)
+            out = await self._read_until_prompt(echo=command.strip() or None)
+        except asyncio.TimeoutError as err:
             raise AcsConnectionError(f"Command {command!r} failed: {err}") from err
         lines = out.split("\n")
+        self._last_prompt = lines[-1] if lines else ""
         # Drop echoed command (first line containing it) and trailing prompt.
         if lines and command.strip() and command.strip() in lines[0]:
             lines = lines[1:]
@@ -321,22 +385,36 @@ class AcsClient:
     async def _cd(self, path: str) -> None:
         if self._cwd == path:
             return
+        self._cwd = None
         out = await self._run_locked(f"cd {path}")
         if parsers.is_error(out):
-            self._cwd = None
             raise AcsCommandError(f"cd {path}: {out.strip()}")
+        # The prompt shows the leaf of the current path; make sure we're there.
+        expected = path.rstrip("/").rsplit("/", 1)[-1] or "/"
+        match = PROMPT_LEAF_RE.search(self._last_prompt or "")
+        if match and match.group(1) != expected:
+            raise AcsConnectionError(
+                f"cd {path} left the CLI at {match.group(1)!r}; session out of sync"
+            )
         self._cwd = path
 
     async def show(self, path: str) -> str:
         """``cd`` to an absolute path and ``show`` it."""
-        async with self._lock:
+
+        async def op() -> str:
             await self._cd(path)
             return await self._run_locked("show")
 
-    async def ls(self, path: str) -> list[str]:
         async with self._lock:
+            return await self._with_retry(op)
+
+    async def ls(self, path: str) -> list[str]:
+        async def op() -> list[str]:
             await self._cd(path)
             return parsers.parse_ls(await self._run_locked("ls"))
+
+        async with self._lock:
+            return await self._with_retry(op)
 
     # ------------------------------------------------------------------ polling
 

@@ -71,3 +71,32 @@ async def test_outlet_control(fw39):
     await c.outlet_action("PDU_B", 7, "off")
     assert state.pdu_outlets["PDU_B"][7][1] is False
     assert ("/access/PDU_B", "off 7") in state.commands
+
+
+async def test_bell_after_prompt(fw39):
+    """The ACS sometimes rings the bell right after the prompt (seen on HA boot)."""
+    c, state = fw39
+    state.bell = True
+    data = await c.fetch_all()
+    assert data.system["firmware"].startswith("3.9.0.4")
+    assert len(data.pdus["PDU_A"]["outlets"]) == 10
+
+
+async def test_startup_glitch(fw39):
+    """Stray second prompt + dropped early keystrokes right after the CLI starts."""
+    c, state = fw39
+    state.startup_glitch = True
+    state.bell = True
+    data = await c.fetch_all()
+    assert data.system["serial_number"] == "0520999999"
+    assert len(data.ports) == 48
+
+
+async def test_retry_after_drop_redoes_cd(fw39):
+    """A reconnect lands at /; the retried show must cd back first."""
+    c, state = fw39
+    await c.connect()
+    await c.show("/power_management/pdus")
+    c._conn.abort()
+    out = await c.show("/system/information")
+    assert "firmware: 3.9.0.4" in out

@@ -89,6 +89,10 @@ class FakeAcs:
         self.cli_command = "CLI"
         self.other_cli_command: str | None = None
         self.system_info = SYSTEM_INFO
+        # Boot-time quirks seen on a real ACS6048: bell after the prompt, a
+        # stray second prompt shortly after startup, early keystrokes dropped.
+        self.bell = False
+        self.startup_glitch = False
 
     def serial_ports(self) -> str:
         rows = []
@@ -232,9 +236,9 @@ class FakeAcs:
         return v
 
 
-def prompt(cwd: str) -> str:
+def prompt(cwd: str, bell: bool = False) -> str:
     leaf = cwd.rstrip("/").split("/")[-1] or "/"
-    return f"--:- {leaf} cli-> "
+    return f"--:- {leaf} cli-> " + ("\x07" if bell else "")
 
 
 ROOT_BANNER = (
@@ -277,11 +281,21 @@ async def run_session(process: asyncssh.SSHServerProcess, acs: FakeAcs) -> None:
             process.stdout.write(f"-bash: {cmd}: command not found\r\n" if cmd else "")
             process.stdout.write("[root@ACS6048 ~]# ")
     cwd = "/"
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     process.stdout.write("Welcome to ACS6000 acs6048-lab.\r\nType help for more information\r\n")
-    process.stdout.write(prompt(cwd))
+    process.stdout.write(prompt(cwd, acs.bell))
+    if acs.startup_glitch:
+        async def stray() -> None:
+            await asyncio.sleep(0.3)
+            process.stdout.write("\r\n" + prompt(cwd, True))
+        asyncio.ensure_future(stray())
     try:
         async for line in process.stdin:
             cmd = line.strip()
+            if acs.startup_glitch and loop.time() - started < 0.6:
+                process.stdout.write("\x07")  # not ready yet: input dropped
+                continue
             process.stdout.write(cmd + "\r\n")  # echo
             if cmd == "exit":
                 break
@@ -294,7 +308,7 @@ async def run_session(process: asyncssh.SSHServerProcess, acs: FakeAcs) -> None:
                 lines = lines[30:]
             if lines:
                 process.stdout.write("\x1b[0m" + "\r\n".join(lines) + "\r\n")
-            process.stdout.write(prompt(cwd))
+            process.stdout.write(prompt(cwd, acs.bell))
     except (asyncssh.BreakReceived, asyncssh.TerminalSizeChanged, asyncssh.ConnectionLost):
         pass
     process.exit(0)
