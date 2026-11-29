@@ -101,3 +101,55 @@ async def test_raw_dump(acs):
     dump = await c.raw_dump()
     assert "PM8_1" in dump["/power_management/pdus"]
     assert "/power_management/pdus/PM8_1/outlets" in dump
+
+
+async def test_root_lands_in_shell_then_cli():
+    server, _, port = await mock_acs.start()
+    c = acs_client.AcsClient("127.0.0.1", "root", "avocent", port, command_timeout=5)
+    await c.connect()
+    data = await c.fetch_all()
+    assert data.system["type"] == "ACS6048"
+    await c.close()
+    server.close()
+
+
+async def test_root_shell_with_lowercase_cli():
+    server, state, port = await mock_acs.start()
+    state.cli_command = "cli"
+    c = acs_client.AcsClient("127.0.0.1", "root", "avocent", port, command_timeout=5)
+    await c.connect()
+    assert (await c.fetch_all()).system["type"] == "ACS6048"
+    await c.close()
+    server.close()
+
+
+async def test_root_shell_skips_other_cli():
+    """Like the real ACS6048: /usr/bin/cli is the ACS CLI, /usr/bin/CLI prints 'cli>'."""
+    server, state, port = await mock_acs.start()
+    state.cli_command, state.other_cli_command = "cli", "CLI"
+    c = acs_client.AcsClient("127.0.0.1", "root", "avocent", port, command_timeout=5)
+    await c.connect()
+    assert (await c.fetch_all()).system["type"] == "ACS6048"
+    await c.close()
+    server.close()
+
+
+async def test_root_shell_other_cli_first_then_real():
+    server, state, port = await mock_acs.start()
+    state.cli_command, state.other_cli_command = "CLI", "cli"
+    c = acs_client.AcsClient("127.0.0.1", "root", "avocent", port, command_timeout=5)
+    await c.connect()
+    assert (await c.fetch_all()).system["type"] == "ACS6048"
+    await c.close()
+    server.close()
+
+
+async def test_root_shell_only_other_cli_gives_clear_error():
+    server, state, port = await mock_acs.start()
+    state.cli_command, state.other_cli_command = "nope", "CLI"
+    c = acs_client.AcsClient("127.0.0.1", "root", "avocent", port, command_timeout=3)
+    with pytest.raises(acs_client.AcsConnectionError) as exc:
+        await c.connect()
+    msg = str(exc.value)
+    assert "cli>" in msg and "admin" in msg
+    server.close()

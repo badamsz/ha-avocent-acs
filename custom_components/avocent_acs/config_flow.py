@@ -56,7 +56,8 @@ async def _probe(data: Mapping[str, Any]) -> tuple[str, dict[str, str]]:
 def _errors_for(err: Exception) -> dict[str, str]:
     if isinstance(err, AcsAuthError):
         return {"base": "invalid_auth"}
-    if isinstance(err, AcsConnectionError):
+    if isinstance(err, (AcsConnectionError, OSError)):
+        _LOGGER.warning("Could not set up ACS: %s", err)
         return {"base": "cannot_connect"}
     _LOGGER.exception("Unexpected error talking to ACS")
     return {"base": "unknown"}
@@ -69,11 +70,13 @@ class AcsConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
+        detail = ""
         if user_input is not None:
             try:
                 fingerprint, info = await _probe(user_input)
             except (AcsError, OSError) as err:
                 errors = _errors_for(err)
+                detail = str(err)
             else:
                 unique = info.get("serial_number") or user_input[CONF_HOST]
                 await self.async_set_unique_id(unique)
@@ -87,6 +90,7 @@ class AcsConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="user",
             data_schema=self.add_suggested_values_to_schema(USER_SCHEMA, user_input or {}),
             errors=errors,
+            description_placeholders={"error": detail},
         )
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
@@ -98,12 +102,14 @@ class AcsConfigFlow(ConfigFlow, domain=DOMAIN):
         """Re-enter the password and re-pin the host key (e.g. after a firmware reflash)."""
         entry = self._get_reauth_entry()
         errors: dict[str, str] = {}
+        detail = ""
         if user_input is not None:
             data = {**entry.data, **user_input}
             try:
                 fingerprint, _ = await _probe(data)
             except (AcsError, OSError) as err:
                 errors = _errors_for(err)
+                detail = str(err)
             else:
                 return self.async_update_reload_and_abort(
                     entry, data_updates={**user_input, CONF_FINGERPRINT: fingerprint}
@@ -119,6 +125,7 @@ class AcsConfigFlow(ConfigFlow, domain=DOMAIN):
             description_placeholders={
                 "host": entry.data[CONF_HOST],
                 "fingerprint": entry.data.get(CONF_FINGERPRINT, "unknown"),
+                "error": detail,
             },
             errors=errors,
         )

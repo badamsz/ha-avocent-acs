@@ -22,7 +22,7 @@
       }
     },
     "error": {
-      "cannot_connect": "Could not connect over SSH or reach the CLI prompt. If the firmware is old, try enabling legacy SSH algorithms.",
+      "cannot_connect": "Could not connect: {error}",
       "invalid_auth": "Username or password rejected.",
       "unknown": "Unexpected error, see the logs."
     },
@@ -43,14 +43,26 @@
   },
   "entity": {
     "binary_sensor": {
-      "power_supply": { "name": "Power supply {number}" }
+      "power_supply": {
+        "name": "Power supply {number}"
+      }
     },
     "sensor": {
-      "last_boot": { "name": "Last boot" },
-      "firmware": { "name": "Firmware" },
-      "memory_used": { "name": "Memory used" },
-      "active_sessions": { "name": "Active sessions" },
-      "ports_in_use": { "name": "Ports in use" },
+      "last_boot": {
+        "name": "Last boot"
+      },
+      "firmware": {
+        "name": "Firmware"
+      },
+      "memory_used": {
+        "name": "Memory used"
+      },
+      "active_sessions": {
+        "name": "Active sessions"
+      },
+      "ports_in_use": {
+        "name": "Ports in use"
+      },
       "serial_port": {
         "name": "{name}",
         "state": {

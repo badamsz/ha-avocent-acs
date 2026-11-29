@@ -65,6 +65,8 @@ class FakeAcs:
         self.locked: set[int] = set()
         self.commands: list[tuple[str, str]] = []
         self.paginate = True
+        self.cli_command = "CLI"
+        self.other_cli_command: str | None = None
 
     def serial_ports(self) -> str:
         rows = []
@@ -152,7 +154,43 @@ def prompt(cwd: str) -> str:
     return f"--:- {leaf} cli-> "
 
 
+ROOT_BANNER = (
+    "WARNING: Improper use of shell commands could lead to data loss,\r\n"
+    "the deletion of important system files or other unexpected result.\r\n"
+    "Please double-check your syntax when typing shell commands.\r\n\r\n"
+)
+
+
 async def run_session(process: asyncssh.SSHServerProcess, acs: FakeAcs) -> None:
+    if process.get_extra_info("username") == "root":
+        # Root lands in bash; the ACS CLI has to be started by hand.
+        process.stdout.write(ROOT_BANNER + "[root@ACS6048 ~]# ")
+        async for line in process.stdin:
+            cmd = line.strip()
+            process.stdout.write(cmd + "\r\n")
+            if cmd == acs.cli_command:
+                break
+            if cmd == acs.other_cli_command:
+                # The other on-box CLI: "cli>" prompt, cd/exit invalid, Ctrl-D leaves.
+                process.stdout.write("\r\n        - Thanks for using the CLI -\r\n\r\ncli>")
+                buf = ""
+                while True:
+                    ch = await process.stdin.read(1)
+                    if not ch or ch == "\x04":
+                        break
+                    if ch == "\n":
+                        word = buf.strip().split(" ")[0]
+                        process.stdout.write(f"\r\n Keyword [{word}] is invalid.\r\ncli>" if word else "\r\ncli>")
+                        buf = ""
+                    else:
+                        buf += ch
+                process.stdout.write("\r\n[root@ACS6048 ~]# ")
+                continue
+            if cmd == "exit":
+                process.exit(0)
+                return
+            process.stdout.write(f"-bash: {cmd}: command not found\r\n" if cmd else "")
+            process.stdout.write("[root@ACS6048 ~]# ")
     cwd = "/"
     process.stdout.write("Welcome to ACS6000 acs6048-lab.\r\nType help for more information\r\n")
     process.stdout.write(prompt(cwd))
@@ -185,7 +223,7 @@ class _Server(asyncssh.SSHServer):
         return True
 
     def validate_password(self, username: str, password: str) -> bool:
-        return username == "admin" and password == "avocent"
+        return username in ("admin", "root") and password == "avocent"
 
 
 async def start(port: int = 0, acs: FakeAcs | None = None) -> tuple[Any, FakeAcs, int]:

@@ -22,6 +22,10 @@ _LOGGER = logging.getLogger(__name__)
 
 CLI_PROMPT_RE = re.compile(r"cli->\s*$")
 SHELL_PROMPT_RE = re.compile(r"[$#]\s*$")
+# Other CLIs that ship on the box (e.g. /usr/bin/CLI prints "cli>"), which
+# don't speak the documented cd/show syntax.
+OTHER_CLI_PROMPT_RE = re.compile(r"cli>\s*$")
+CLI_COMMANDS = ("cli", "CLI")
 PAGER_RE = re.compile(r"(--\s*more\s*--|\(more\)|press any key|<space>)", re.IGNORECASE)
 
 LEGACY_KEX = (
@@ -165,15 +169,52 @@ class AcsClient:
                 term_type="vt100", term_size=(250, 1000), encoding="utf-8"
             )
             banner = await self._read_until_prompt(allow_shell=True)
-            if not CLI_PROMPT_RE.search(banner.rstrip("\n").split("\n")[-1]):
-                # Logged in as root/shell user: start the CLI.
-                self._proc.stdin.write("CLI\n")
-                await self._read_until_prompt()
+            if not CLI_PROMPT_RE.search(_last_line(banner)):
+                await self._start_cli_from_shell(banner)
+        except AcsConnectionError:
+            await self.close()
+            raise
         except (asyncssh.Error, OSError, asyncio.TimeoutError) as err:
             await self.close()
-            raise AcsConnectionError(f"Could not reach the ACS CLI: {err}") from err
+            raise AcsConnectionError(
+                f"Could not reach the ACS CLI: {err or type(err).__name__}"
+            ) from err
         self._cwd = "/"
         return seen
+
+    async def _start_cli_from_shell(self, banner: str) -> None:
+        """Logged in to a Linux shell (e.g. root): launch the ACS CLI."""
+        assert self._proc is not None
+        if not SHELL_PROMPT_RE.search(_last_line(banner)):
+            raise AcsConnectionError(
+                f"Unrecognized prompt after login: {_last_line(banner)[-80:]!r}"
+            )
+        tried: list[str] = []
+        for cmd in CLI_COMMANDS:
+            _LOGGER.debug("At shell prompt, starting %s", cmd)
+            self._proc.stdin.write(cmd + "\n")
+            out = await self._read_until_prompt(allow_shell=True, allow_other_cli=True)
+            last = _last_line(out)
+            if CLI_PROMPT_RE.search(last):
+                return
+            if OTHER_CLI_PROMPT_RE.search(last):
+                # Wrong CLI: leave it (Ctrl-D) and try the next one.
+                tried.append(f"{cmd} -> {last.strip()!r}")
+                self._proc.stdin.write("\x04")
+                try:
+                    await self._read_until_prompt(allow_shell=True)
+                except asyncio.TimeoutError as err:
+                    raise AcsConnectionError(
+                        f"Started {cmd}, got prompt {last.strip()!r} (not the ACS "
+                        "configuration CLI) and could not leave it"
+                    ) from err
+                continue
+            tried.append(f"{cmd} -> {last.strip()[-60:]!r}")
+        raise AcsConnectionError(
+            "Logged in to a shell but could not start the ACS CLI ("
+            + "; ".join(tried)
+            + "). Try logging in as admin instead of root."
+        )
 
     async def close(self) -> None:
         """Close the session."""
@@ -197,7 +238,9 @@ class AcsClient:
     def connected(self) -> bool:
         return self._conn is not None and self._proc is not None
 
-    async def _read_until_prompt(self, allow_shell: bool = False) -> str:
+    async def _read_until_prompt(
+        self, allow_shell: bool = False, allow_other_cli: bool = False
+    ) -> str:
         assert self._proc is not None
         buf = ""
         loop = asyncio.get_running_loop()
@@ -205,19 +248,27 @@ class AcsClient:
         while True:
             remaining = deadline - loop.time()
             if remaining <= 0:
-                raise asyncio.TimeoutError(f"No prompt; last output: {buf[-200:]!r}")
+                raise asyncio.TimeoutError(
+                    f"no CLI prompt within {self.command_timeout:.0f}s; last output: "
+                    f"{parsers.strip_ansi(buf)[-200:]!r}"
+                )
             try:
                 chunk = await asyncio.wait_for(self._proc.stdout.read(65536), remaining)
             except asyncio.TimeoutError:
                 if allow_shell and SHELL_PROMPT_RE.search(parsers.strip_ansi(buf)):
                     return parsers.strip_ansi(buf)
-                raise
+                raise asyncio.TimeoutError(
+                    f"no CLI prompt within {self.command_timeout:.0f}s; last output: "
+                    f"{parsers.strip_ansi(buf)[-200:]!r}"
+                ) from None
             if not chunk:
                 raise AcsConnectionError("Session closed by ACS")
             buf += chunk
             clean = parsers.strip_ansi(buf)
             last = clean.rstrip(" ").split("\n")[-1]
             if CLI_PROMPT_RE.search(last):
+                return clean
+            if allow_other_cli and OTHER_CLI_PROMPT_RE.search(last):
                 return clean
             if PAGER_RE.search(last):
                 # Drop the pager prompt so it doesn't glue onto the next row.
@@ -498,3 +549,6 @@ def _memory_percent(usage: dict[str, Any]) -> float | None:
                 return round((total - free) / total * 100, 1)
     return None
 
+
+def _last_line(text: str) -> str:
+    return text.rstrip("\n").split("\n")[-1]
