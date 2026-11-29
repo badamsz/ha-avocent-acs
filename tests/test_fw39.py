@@ -71,6 +71,10 @@ async def test_outlet_control(fw39):
     await c.outlet_action("PDU_B", 7, "off")
     assert state.pdu_outlets["PDU_B"][7][1] is False
     assert ("/access/PDU_B", "off 7") in state.commands
+    # Firmware 3.9 asks "(yes, no)" before switching; we answered yes each time.
+    assert state.confirmations == ["yes", "yes"]
+    # And the session is still in sync for the next poll.
+    assert (await c.fetch_all()).pdus["PDU_B"]["outlets"][7]["state"] is False
 
 
 async def test_bell_after_prompt(fw39):
@@ -100,3 +104,14 @@ async def test_retry_after_drop_redoes_cd(fw39):
     c._conn.abort()
     out = await c.show("/system/information")
     assert "firmware: 3.9.0.4" in out
+
+
+async def test_unexpected_confirmation_is_declined(fw39):
+    """A confirmation outside an outlet command gets 'no', never 'yes'."""
+    c, state = fw39
+    await c.connect()
+    async with c._lock:
+        await c._cd("/access/PDU_A")
+        await c._run_locked("off 3")  # not via outlet_action: confirm=False
+    assert state.confirmations == ["no"]
+    assert state.pdu_outlets["PDU_A"][3][1] is True

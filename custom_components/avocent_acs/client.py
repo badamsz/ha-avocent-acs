@@ -21,6 +21,8 @@ from . import parsers
 _LOGGER = logging.getLogger(__name__)
 
 CLI_PROMPT_RE = re.compile(r"cli->\s*$")
+# "Are you sure you want to turn on the outlet(s)? (yes, no) : "
+CONFIRM_RE = re.compile(r"\(\s*yes\s*[,/]\s*no\s*\)\s*:?\s*$", re.IGNORECASE)
 # "--:- information cli->", "**:- / cli->", "--:#- [hosts] cli->" -> leaf name
 PROMPT_LEAF_RE = re.compile(r"[-*]{2}:[#-]?-?\s+(?:\[[^\]]*\]\s+)?(\S+)\s+cli->\s*$")
 SHELL_PROMPT_RE = re.compile(r"[$#]\s*$")
@@ -270,12 +272,17 @@ class AcsClient:
         allow_shell: bool = False,
         allow_other_cli: bool = False,
         echo: str | None = None,
+        confirm: bool = False,
     ) -> str:
         """Read until a CLI prompt.
 
         With ``echo``, only a prompt that comes after the echoed command counts,
         so a stray earlier prompt can't be mistaken for this command's end.
+
+        A "(yes, no)" confirmation is answered "yes" when ``confirm`` is set
+        (outlet commands the user asked for) and "no" otherwise.
         """
+        answered = 0
         assert self._proc is not None
         buf = ""
         loop = asyncio.get_running_loop()
@@ -322,6 +329,18 @@ class AcsClient:
                 return clean
             if allow_other_cli and OTHER_CLI_PROMPT_RE.search(last):
                 return clean
+            if CONFIRM_RE.search(last):
+                # Count confirmation lines so each one is answered exactly once.
+                confirms = sum(
+                    1 for ln in clean.split("\n") if CONFIRM_RE.search(ln.rstrip(" "))
+                )
+                if confirms > answered:
+                    answered = confirms
+                    if answered > 3:
+                        raise AcsCommandError(f"Unexpected repeated confirmation: {last.strip()}")
+                    _LOGGER.debug("Answering %s to %r", "yes" if confirm else "no", last.strip())
+                    self._proc.stdin.write("yes\n" if confirm else "no\n")
+                continue
             if PAGER_RE.search(last):
                 # Drop the pager prompt so it doesn't glue onto the next row.
                 cut = buf.rfind("\n")
@@ -364,13 +383,13 @@ class AcsClient:
                 await self.close()
                 raise AcsConnectionError(str(err2) or type(err2).__name__) from err2
 
-    async def _run_locked(self, command: str) -> str:
+    async def _run_locked(self, command: str, *, confirm: bool = False) -> str:
         if not self.connected:
             await self.connect()
         assert self._proc is not None
         self._proc.stdin.write(command + "\n")
         try:
-            out = await self._read_until_prompt(echo=command.strip() or None)
+            out = await self._read_until_prompt(echo=command.strip() or None, confirm=confirm)
         except asyncio.TimeoutError as err:
             raise AcsConnectionError(f"Command {command!r} failed: {err}") from err
         lines = out.split("\n")
@@ -593,7 +612,12 @@ class AcsClient:
                 except AcsCommandError as err:
                     last_err = str(err)
                     continue
-                out = await self._run_locked(f"{action} {outlet}")
+                try:
+                    out = await self._run_locked(f"{action} {outlet}", confirm=True)
+                except AcsConnectionError:
+                    # Don't leave the CLI mid-command (e.g. at a prompt) for the next poll.
+                    await self.close()
+                    raise
                 if not parsers.is_error(out):
                     return
                 last_err = out.strip()

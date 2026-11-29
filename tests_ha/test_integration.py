@@ -163,6 +163,14 @@ async def test_real_39_firmware_as_root(hass: HomeAssistant, fake_acs):
     assert st("0520999999_pdu_PDU_A_outlet_9").attributes["friendly_name"] == "PDU_A Outlet 9"
     assert st("0520999999_pdu_PDU_A_outlet_10").attributes["friendly_name"] == "PDU_A Outlet 10"  # PM10i reports no lock column
 
+    # PDU devices hang off the console server device
+    from homeassistant.helpers import device_registry as dr
+    devreg = dr.async_get(hass)
+    acs_dev = devreg.async_get_device(identifiers={(DOMAIN, "0520999999")})
+    pdu_dev = devreg.async_get_device(identifiers={(DOMAIN, "0520999999_pdu_PDU_A")})
+    assert acs_dev and pdu_dev and pdu_dev.via_device_id == acs_dev.id
+    assert entry.runtime_data.parent_device_id == acs_dev.id
+
     # Ports: PDUs in /access must not leak into serial ports
     assert reg.async_get(ids["0520999999_port_1"]).disabled_by is not None  # power port
     assert st("0520999999_port_4").state == "idle"

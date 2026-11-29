@@ -33,6 +33,7 @@ class AcsCoordinator(DataUpdateCoordinator[AcsData]):
             name=f"{DOMAIN} {entry.data[CONF_HOST]}",
             update_interval=timedelta(seconds=interval),
         )
+        self.parent_device_id: str | None = None
         self.client = AcsClient(
             entry.data[CONF_HOST],
             entry.data[CONF_USERNAME],

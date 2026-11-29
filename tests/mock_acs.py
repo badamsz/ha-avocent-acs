@@ -92,6 +92,7 @@ class FakeAcs:
         # Boot-time quirks seen on a real ACS6048: bell after the prompt, a
         # stray second prompt shortly after startup, early keystrokes dropped.
         self.bell = False
+        self.confirmations: list[str] = []
         self.startup_glitch = False
 
     def serial_ports(self) -> str:
@@ -299,6 +300,17 @@ async def run_session(process: asyncssh.SSHServerProcess, acs: FakeAcs) -> None:
             process.stdout.write(cmd + "\r\n")  # echo
             if cmd == "exit":
                 break
+            verb = cmd.split(" ")[0] if cmd else ""
+            if acs.profile == "fw39" and verb in {"on", "off", "cycle"} and cwd.startswith("/access/PDU_"):
+                # Firmware 3.9 asks before switching outlets.
+                word = {"on": "turn on", "off": "turn off", "cycle": "cycle"}[verb]
+                process.stdout.write(f"Are you sure you want to {word} the outlet(s)? (yes, no) : ")
+                answer = (await process.stdin.readline()).strip()
+                process.stdout.write(answer + "\r\n")
+                acs.confirmations.append(answer)
+                if answer != "yes":
+                    process.stdout.write(prompt(cwd, acs.bell))
+                    continue
             cwd, out = acs.handle(cwd, cmd)
             lines = out.splitlines()
             if acs.paginate and len(lines) > 30:
