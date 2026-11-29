@@ -154,8 +154,9 @@ before they're ever put into a command.
 
 * Home Assistant 2025.4 or newer. On newer releases, PDU devices are linked with
   `via_device_id`; older ones use `via_device`.
-* `asyncssh` is held below 2.24 for now, because 2.24+ needs a newer `cryptography`
-  than Home Assistant ships.
+* Requires `asyncssh>=2.17`. Home Assistant installs the newest version that fits
+  its own `cryptography` pin: 2.24.x on HA 2026.7 and newer (asyncssh 2.24 needs
+  `cryptography>=48.0.1`), 2.23.x on older releases.
 
 ## Development
 
