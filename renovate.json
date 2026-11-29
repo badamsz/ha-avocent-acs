@@ -1,0 +1,40 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    ":dependencyDashboard"
+  ],
+  "timezone": "America/New_York",
+  "schedule": ["before 6am on monday"],
+  "labels": ["dependencies"],
+  "minimumReleaseAge": "3 days",
+  "platformAutomerge": false,
+  "packageRules": [
+    {
+      "description": "GitHub Actions: group, and automerge non-major once CI passes",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions",
+      "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
+      "automerge": true
+    },
+    {
+      "description": "Major GitHub Actions bumps get their own PR for review",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["major"],
+      "groupName": null,
+      "automerge": false
+    },
+    {
+      "description": "The HA test harness pins an exact Home Assistant release, so each bump is a compatibility test against a newer HA. Automerge when CI is green.",
+      "matchPackageNames": ["pytest-homeassistant-custom-component"],
+      "automerge": true,
+      "minimumReleaseAge": "1 day"
+    },
+    {
+      "description": "asyncssh is capped because 2.24+ needs cryptography>=48, newer than Home Assistant pins. Raise the cap by hand once HA ships a compatible cryptography.",
+      "matchPackageNames": ["asyncssh"],
+      "enabled": false
+    }
+  ]
+}
