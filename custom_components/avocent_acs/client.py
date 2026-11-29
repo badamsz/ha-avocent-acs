@@ -1,0 +1,500 @@
+"""Async SSH client for the Avocent ACS 6000 CLI.
+
+Keeps one interactive SSH session open, drives the CLI by waiting for the
+``cli->`` prompt after every command, and turns the output into Python data
+with :mod:`.parsers`. No Home Assistant imports, so it can be used and tested
+standalone.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import asyncssh
+
+from . import parsers
+
+_LOGGER = logging.getLogger(__name__)
+
+CLI_PROMPT_RE = re.compile(r"cli->\s*$")
+SHELL_PROMPT_RE = re.compile(r"[$#]\s*$")
+PAGER_RE = re.compile(r"(--\s*more\s*--|\(more\)|press any key|<space>)", re.IGNORECASE)
+
+LEGACY_KEX = (
+    "curve25519-sha256",
+    "curve25519-sha256@libssh.org",
+    "ecdh-sha2-nistp256",
+    "ecdh-sha2-nistp384",
+    "diffie-hellman-group-exchange-sha256",
+    "diffie-hellman-group14-sha256",
+    "diffie-hellman-group14-sha1",
+    "diffie-hellman-group-exchange-sha1",
+    "diffie-hellman-group1-sha1",
+)
+LEGACY_HOST_KEY = (
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
+    "ssh-rsa",
+    "ssh-dss",
+)
+LEGACY_ENC = (
+    "aes128-ctr",
+    "aes192-ctr",
+    "aes256-ctr",
+    "aes128-gcm@openssh.com",
+    "aes256-gcm@openssh.com",
+    "aes128-cbc",
+    "aes256-cbc",
+    "3des-cbc",
+)
+LEGACY_MAC = (
+    "hmac-sha2-256",
+    "hmac-sha2-512",
+    "hmac-sha1",
+)
+
+# Characters we refuse in identifiers we interpolate into CLI commands.
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+
+
+class AcsError(Exception):
+    """Base error."""
+
+
+class AcsConnectionError(AcsError):
+    """Could not connect, or the session dropped."""
+
+
+class AcsAuthError(AcsError):
+    """Login rejected."""
+
+
+class AcsHostKeyError(AcsError):
+    """Host key did not match the pinned fingerprint."""
+
+
+class AcsCommandError(AcsError):
+    """The CLI rejected a command."""
+
+
+@dataclass
+class AcsData:
+    """Snapshot of everything the integration polls."""
+
+    system: dict[str, str] = field(default_factory=dict)
+    usage: dict[str, Any] = field(default_factory=dict)
+    sessions: list[dict[str, str]] = field(default_factory=list)
+    ports: dict[int, dict[str, Any]] = field(default_factory=dict)
+    pdus: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+class AcsClient:
+    """One persistent CLI session to an ACS 6000."""
+
+    def __init__(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        port: int = 22,
+        *,
+        fingerprint: str | None = None,
+        legacy_algorithms: bool = False,
+        command_timeout: float = 20.0,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.username = username
+        self._password = password
+        self.fingerprint = fingerprint
+        self.legacy_algorithms = legacy_algorithms
+        self.command_timeout = command_timeout
+        self._conn: asyncssh.SSHClientConnection | None = None
+        self._proc: asyncssh.SSHClientProcess | None = None
+        self._lock = asyncio.Lock()
+        self._cwd: str | None = None
+
+    # ------------------------------------------------------------------ connect
+
+    async def connect(self) -> str:
+        """Open the SSH session and land at the CLI prompt.
+
+        Returns the server host key fingerprint (SHA256) so callers can pin it.
+        """
+        await self.close()
+        options: dict[str, Any] = {
+            "username": self.username,
+            "password": self._password,
+            "known_hosts": None,  # we pin the fingerprint ourselves below
+            "client_keys": None,
+            "agent_path": None,
+            "connect_timeout": 15,
+            "keepalive_interval": 30,
+        }
+        if self.legacy_algorithms:
+            options.update(
+                kex_algs=list(LEGACY_KEX),
+                server_host_key_algs=list(LEGACY_HOST_KEY),
+                encryption_algs=list(LEGACY_ENC),
+                mac_algs=list(LEGACY_MAC),
+            )
+        try:
+            self._conn = await asyncssh.connect(self.host, self.port, **options)
+        except asyncssh.PermissionDenied as err:
+            raise AcsAuthError("Authentication failed") from err
+        except (OSError, asyncssh.Error, asyncio.TimeoutError) as err:
+            raise AcsConnectionError(f"Cannot connect to {self.host}: {err}") from err
+
+        key = self._conn.get_server_host_key()
+        seen = key.get_fingerprint("sha256") if key else ""
+        if self.fingerprint and seen != self.fingerprint:
+            self._conn.close()
+            self._conn = None
+            raise AcsHostKeyError(
+                f"Host key changed for {self.host}: expected {self.fingerprint}, got {seen}"
+            )
+
+        try:
+            self._proc = await self._conn.create_process(
+                term_type="vt100", term_size=(250, 1000), encoding="utf-8"
+            )
+            banner = await self._read_until_prompt(allow_shell=True)
+            if not CLI_PROMPT_RE.search(banner.rstrip("\n").split("\n")[-1]):
+                # Logged in as root/shell user: start the CLI.
+                self._proc.stdin.write("CLI\n")
+                await self._read_until_prompt()
+        except (asyncssh.Error, OSError, asyncio.TimeoutError) as err:
+            await self.close()
+            raise AcsConnectionError(f"Could not reach the ACS CLI: {err}") from err
+        self._cwd = "/"
+        return seen
+
+    async def close(self) -> None:
+        """Close the session."""
+        if self._proc is not None:
+            try:
+                self._proc.stdin.write("exit\n")
+            except Exception:  # noqa: BLE001
+                pass
+            self._proc.close()
+            self._proc = None
+        if self._conn is not None:
+            self._conn.close()
+            try:
+                await asyncio.wait_for(self._conn.wait_closed(), 5)
+            except Exception:  # noqa: BLE001
+                pass
+            self._conn = None
+        self._cwd = None
+
+    @property
+    def connected(self) -> bool:
+        return self._conn is not None and self._proc is not None
+
+    async def _read_until_prompt(self, allow_shell: bool = False) -> str:
+        assert self._proc is not None
+        buf = ""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.command_timeout
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(f"No prompt; last output: {buf[-200:]!r}")
+            try:
+                chunk = await asyncio.wait_for(self._proc.stdout.read(65536), remaining)
+            except asyncio.TimeoutError:
+                if allow_shell and SHELL_PROMPT_RE.search(parsers.strip_ansi(buf)):
+                    return parsers.strip_ansi(buf)
+                raise
+            if not chunk:
+                raise AcsConnectionError("Session closed by ACS")
+            buf += chunk
+            clean = parsers.strip_ansi(buf)
+            last = clean.rstrip(" ").split("\n")[-1]
+            if CLI_PROMPT_RE.search(last):
+                return clean
+            if PAGER_RE.search(last):
+                # Drop the pager prompt so it doesn't glue onto the next row.
+                cut = buf.rfind("\n")
+                buf = buf[: cut + 1] if cut >= 0 else ""
+                self._proc.stdin.write(" ")
+                continue
+            if allow_shell and SHELL_PROMPT_RE.search(last) and "cli->" not in last:
+                # Give the CLI a moment in case this is just part of a banner.
+                try:
+                    more = await asyncio.wait_for(self._proc.stdout.read(65536), 1.5)
+                    if more:
+                        buf += more
+                        continue
+                except asyncio.TimeoutError:
+                    return clean
+
+    # ------------------------------------------------------------------ commands
+
+    async def run(self, command: str) -> str:
+        """Run one CLI command and return its output (echo and prompt removed)."""
+        async with self._lock:
+            return await self._run_locked(command)
+
+    async def _run_locked(self, command: str, *, _retry: bool = True) -> str:
+        if not self.connected:
+            await self.connect()
+        assert self._proc is not None
+        try:
+            self._proc.stdin.write(command + "\n")
+            out = await self._read_until_prompt()
+        except (AcsConnectionError, asyncssh.Error, OSError, asyncio.TimeoutError) as err:
+            await self.close()
+            if _retry:
+                _LOGGER.debug("Command %r failed (%s); reconnecting", command, err)
+                await self.connect()
+                return await self._run_locked(command, _retry=False)
+            raise AcsConnectionError(f"Command {command!r} failed: {err}") from err
+        lines = out.split("\n")
+        # Drop echoed command (first line containing it) and trailing prompt.
+        if lines and command.strip() and command.strip() in lines[0]:
+            lines = lines[1:]
+        if lines and CLI_PROMPT_RE.search(lines[-1]):
+            lines = lines[:-1]
+        return "\n".join(lines).strip("\n")
+
+    async def _cd(self, path: str) -> None:
+        if self._cwd == path:
+            return
+        out = await self._run_locked(f"cd {path}")
+        if parsers.is_error(out):
+            self._cwd = None
+            raise AcsCommandError(f"cd {path}: {out.strip()}")
+        self._cwd = path
+
+    async def show(self, path: str) -> str:
+        """``cd`` to an absolute path and ``show`` it."""
+        async with self._lock:
+            await self._cd(path)
+            return await self._run_locked("show")
+
+    async def ls(self, path: str) -> list[str]:
+        async with self._lock:
+            await self._cd(path)
+            return parsers.parse_ls(await self._run_locked("ls"))
+
+    # ------------------------------------------------------------------ polling
+
+    async def fetch_all(self) -> AcsData:
+        """Poll everything the integration exposes."""
+        data = AcsData()
+
+        data.system = parsers.parse_kv(await self.show("/system/information"))
+
+        try:
+            data.usage = await self._fetch_usage()
+        except AcsCommandError as err:
+            _LOGGER.debug("Usage not available: %s", err)
+
+        try:
+            data.sessions = parsers.parse_table(await self.show("/active_sessions"))
+        except AcsCommandError as err:
+            _LOGGER.debug("Active sessions not available: %s", err)
+
+        data.ports = await self._fetch_ports(data.sessions)
+
+        try:
+            data.pdus = await self._fetch_pdus()
+        except AcsCommandError as err:
+            _LOGGER.debug("Power management not available: %s", err)
+
+        return data
+
+    async def _fetch_usage(self) -> dict[str, Any]:
+        usage: dict[str, Any] = {}
+        children = await self.ls("/system/usage")
+        for child in children or [""]:
+            path = f"/system/usage/{child}" if child else "/system/usage"
+            text = await self.show(path)
+            rows = parsers.parse_table(text)
+            usage[child or "usage"] = rows or parsers.parse_kv(text)
+        memory = _memory_percent(usage)
+        if memory is not None:
+            usage["memory_used_pct"] = memory
+        return usage
+
+    async def _fetch_ports(self, sessions: list[dict[str, str]]) -> dict[int, dict[str, Any]]:
+        ports: dict[int, dict[str, Any]] = {}
+        try:
+            for row in parsers.parse_table(await self.show("/ports/serial_ports")):
+                num = parsers.parse_number(parsers.find_col(row, "port", "col0"))
+                if num is None:
+                    continue
+                ports[int(num)] = {
+                    "number": int(num),
+                    "device": parsers.find_col(row, "device"),
+                    "name": parsers.find_col(row, "name"),
+                    "profile": (parsers.find_col(row, "profile") or "").lower(),
+                    "settings": parsers.find_col(row, "settings"),
+                    "status": None,
+                    "users": [],
+                }
+        except AcsCommandError as err:
+            _LOGGER.debug("Serial port config not available: %s", err)
+
+        # Access-level view gives Idle / In-Use per target.
+        try:
+            for row in parsers.parse_table(await self.show("/access")):
+                name = parsers.find_col(row, "name")
+                port_raw = parsers.find_col(row, "port")
+                status = parsers.find_col(row, "status")
+                num = parsers.parse_number(port_raw)
+                target = None
+                if num is not None and int(num) in ports:
+                    target = ports[int(num)]
+                else:
+                    target = next((p for p in ports.values() if p["name"] == name), None)
+                if target is not None:
+                    target["status"] = status
+                    target["access_name"] = name
+        except AcsCommandError as err:
+            _LOGGER.debug("Access view not available: %s", err)
+
+        for sess in sessions:
+            tgt = parsers.find_col(sess, "target_name", "target")
+            user = parsers.find_col(sess, "user")
+            if not tgt:
+                continue
+            for port in ports.values():
+                if tgt in (port.get("name"), port.get("access_name")):
+                    port["users"].append(user)
+        return ports
+
+    async def _fetch_pdus(self) -> dict[str, dict[str, Any]]:
+        pdus: dict[str, dict[str, Any]] = {}
+        rows = parsers.parse_table(await self.show("/power_management/pdus"))
+        for row in rows:
+            pdu = parsers.interpret_pdu_row(row)
+            if not pdu["id"] or not SAFE_ID_RE.match(pdu["id"]):
+                continue
+            # Per-PDU details (some firmware puts readings here instead).
+            try:
+                details = parsers.parse_kv(
+                    await self.show(f"/power_management/pdus/{pdu['id']}")
+                )
+                pdu["details"] = details
+                for key, val in details.items():
+                    num = parsers.parse_number(val)
+                    if num is None:
+                        continue
+                    for reading in ("current", "power", "voltage", "temperature", "energy"):
+                        if reading in key and reading not in pdu["readings"]:
+                            pdu["readings"][reading] = num
+            except AcsCommandError:
+                pdu["details"] = {}
+            pdu["outlets"] = await self._fetch_outlets(pdu["id"])
+            pdus[pdu["id"]] = pdu
+        return pdus
+
+    async def _fetch_outlets(self, pdu_id: str) -> dict[int, dict[str, Any]]:
+        for path in (
+            f"/power_management/pdus/{pdu_id}/outlets",
+            f"/access/{pdu_id}/outlets",
+        ):
+            try:
+                rows = parsers.parse_table(await self.show(path))
+            except AcsCommandError:
+                continue
+            if rows:
+                return {o["number"]: o for o in parsers.interpret_outlets(rows)}
+        return {}
+
+    # ------------------------------------------------------------------ control
+
+    async def outlet_action(self, pdu_id: str, outlet: int, action: str) -> None:
+        """Run ``on``/``off``/``cycle``/``lock``/``unlock`` on one outlet."""
+        if action not in {"on", "off", "cycle", "lock", "unlock"}:
+            raise ValueError(f"Unsupported action {action}")
+        if not SAFE_ID_RE.match(pdu_id):
+            raise ValueError(f"Unsafe PDU id {pdu_id!r}")
+        outlet = int(outlet)
+        paths = [f"/power_management/pdus/{pdu_id}/outlets"]
+        if action in {"on", "off", "cycle"}:
+            paths = [f"/access/{pdu_id}", f"/access/{pdu_id}/outlets", *paths]
+        last_err = ""
+        async with self._lock:
+            for path in paths:
+                try:
+                    await self._cd(path)
+                except AcsCommandError as err:
+                    last_err = str(err)
+                    continue
+                out = await self._run_locked(f"{action} {outlet}")
+                if not parsers.is_error(out):
+                    return
+                last_err = out.strip()
+        raise AcsCommandError(f"{action} outlet {outlet} on {pdu_id} failed: {last_err}")
+
+    async def raw_dump(self) -> dict[str, str]:
+        """Raw output of the views we parse, for diagnostics."""
+        dump: dict[str, str] = {}
+        paths = [
+            "/system/information",
+            "/system/usage",
+            "/active_sessions",
+            "/ports/serial_ports",
+            "/access",
+            "/power_management/pdus",
+        ]
+        try:
+            for child in await self.ls("/system/usage"):
+                paths.append(f"/system/usage/{child}")
+        except AcsCommandError:
+            pass
+        try:
+            rows = parsers.parse_table(await self.show("/power_management/pdus"))
+            for row in rows:
+                pid = parsers.interpret_pdu_row(row)["id"]
+                if pid and SAFE_ID_RE.match(pid):
+                    paths += [
+                        f"/power_management/pdus/{pid}",
+                        f"/power_management/pdus/{pid}/outlets",
+                        f"/access/{pid}",
+                        f"/access/{pid}/outlets",
+                    ]
+        except AcsCommandError:
+            pass
+        for path in paths:
+            try:
+                dump[path] = await self.show(path)
+            except AcsError as err:
+                dump[path] = f"<error: {err}>"
+            try:
+                dump[f"{path} [ls]"] = " ".join(await self.ls(path))
+            except AcsError:
+                pass
+        return dump
+
+
+def _memory_percent(usage: dict[str, Any]) -> float | None:
+    """Best-effort memory used % from whatever /system/usage returned."""
+    for key, value in usage.items():
+        if "mem" not in key:
+            continue
+        rows = value if isinstance(value, list) else [value]
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            total = parsers.parse_number(parsers.find_col(row, "total"))
+            used = parsers.parse_number(parsers.find_col(row, "used"))
+            free = parsers.parse_number(parsers.find_col(row, "free"))
+            pct = parsers.find_col(row, "use_pct", "used_pct", "pct")
+            if pct is not None and parsers.parse_number(pct) is not None:
+                return parsers.parse_number(pct)
+            if total and used is not None:
+                return round(used / total * 100, 1)
+            if total and free is not None:
+                return round((total - free) / total * 100, 1)
+    return None
+

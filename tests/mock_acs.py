@@ -1,0 +1,212 @@
+"""A tiny fake ACS 6000 CLI served over SSH, for testing the client.
+
+Output text is modelled on the ACS 6000 Command Reference Guide. Run directly
+to poke at it by hand:  python tests/mock_acs.py  (then ssh -p 8022 admin@localhost,
+password "avocent").
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import asyncssh
+
+SYSTEM_INFO = """\
+type: ACS6048
+name: acs6048-lab
+ip address: 192.168.10.20
+model: ACS6048DAC
+part number: ACS6048DAC-404
+serial number: 0520123456
+firmware: 3.6.0.11
+bootcode: 1.0.12
+date: Sat Nov 28 23:20:01 EST 2026
+uptime: 12 days, 3 hours, 4 minutes, 5 seconds
+power supply #1: on
+power supply #2: off
+"""
+
+USAGE_MEMORY = """\
+Memory Type     Total (kB)   Used (kB)  Free (kB)
+=============== ============ ========== ==========
+Memory          1034508      412300     622208
+"""
+
+SESSIONS = """\
+ID   User       Client IP       Session Type  Target Name
+==== ========== =============== ============= ===============
+1    admin      192.168.10.5    SSH           CLI
+2    brian      192.168.10.6    SSH           core-switch-01
+"""
+
+SERIAL_PORTS_HEADER = """\
+Port Device Name               Profile Settings
+==== ====== ================== ======= =========================
+"""
+
+ACCESS_HEADER = """\
+Name                Port Type    Status
+=================== ==== ======= =======
+"""
+
+PDUS = """\
+PDU ID       Serial Port  Model          Vendor   Outlets  Current (A)  Power (W)
+============ ============ ============== ======== ======== ============ =========
+PM8_1        47           PM8i-20        Avocent  8        3.2          690
+"""
+
+
+class FakeAcs:
+    """State shared by all sessions."""
+
+    def __init__(self) -> None:
+        self.outlets = {i: (f"outlet{i}" if i != 1 else "nas", i % 2 == 1) for i in range(1, 9)}
+        self.locked: set[int] = set()
+        self.commands: list[tuple[str, str]] = []
+        self.paginate = True
+
+    def serial_ports(self) -> str:
+        rows = []
+        for n in range(1, 49):
+            name = "core-switch-01" if n == 2 else ("PM8_1" if n == 47 else f"ttyS{n}")
+            profile = "power" if n == 47 else ("cas" if n <= 4 else "disabled")
+            rows.append(f"{n:<4} ttyS{n:<2} {name:<18} {profile:<7} 9600_8N1_telnet-ssh_local")
+        return SERIAL_PORTS_HEADER + "\n".join(rows) + "\n"
+
+    def access(self) -> str:
+        rows = []
+        for n in range(1, 5):
+            name = "core-switch-01" if n == 2 else f"ttyS{n}"
+            status = "In-Use" if n == 2 else "Idle"
+            rows.append(f"{name:<19} {n:<4} serial  {status}")
+        rows.append(f"{'PM8_1':<19} {47:<4} power   Idle")
+        return ACCESS_HEADER + "\n".join(rows) + "\n"
+
+    def outlet_table(self) -> str:
+        head = (
+            "Outlet Name                 Status  Lock\n"
+            "====== ==================== ======= ========\n"
+        )
+        rows = [
+            f"{n:<6} {name:<20} {'ON' if on else 'OFF':<7} {'locked' if n in self.locked else 'unlocked'}"
+            for n, (name, on) in self.outlets.items()
+        ]
+        return head + "\n".join(rows) + "\n"
+
+    def handle(self, cwd: str, cmd: str) -> tuple[str, str]:
+        """Return (new_cwd, output)."""
+        self.commands.append((cwd, cmd))
+        parts = cmd.split()
+        if not parts:
+            return cwd, ""
+        verb, args = parts[0], parts[1:]
+        if verb == "cd":
+            target = args[0] if args else "/"
+            new = target if target.startswith("/") else cwd.rstrip("/") + "/" + target
+            if new.rstrip("/") not in self.paths():
+                return cwd, f"Error: Invalid path: {target}"
+            return new.rstrip("/") or "/", ""
+        if verb == "show":
+            return cwd, self.views().get(cwd, "")
+        if verb == "ls":
+            kids = sorted(
+                p[len(cwd.rstrip("/")) + 1 :].split("/")[0]
+                for p in self.paths()
+                if p.startswith(cwd.rstrip("/") + "/") and p != cwd
+            )
+            return cwd, "  ".join(f"{k}/" for k in dict.fromkeys(kids))
+        if verb in {"on", "off", "cycle"} and cwd == "/access/PM8_1":
+            n = int(args[0])
+            name, _ = self.outlets[n]
+            if n in self.locked:
+                return cwd, f"Error: outlet {n} is locked"
+            self.outlets[n] = (name, verb != "off")
+            return cwd, f"Outlet {n} turned {verb}."
+        if verb in {"lock", "unlock"} and cwd == "/power_management/pdus/PM8_1/outlets":
+            n = int(args[0])
+            (self.locked.add if verb == "lock" else self.locked.discard)(n)
+            return cwd, ""
+        return cwd, f"Error: Invalid command: {verb}"
+
+    def views(self) -> dict[str, str]:
+        return {
+            "/system/information": SYSTEM_INFO,
+            "/system/usage/memory": USAGE_MEMORY,
+            "/active_sessions": SESSIONS,
+            "/ports/serial_ports": self.serial_ports(),
+            "/access": self.access(),
+            "/power_management/pdus": PDUS,
+            "/power_management/pdus/PM8_1": "pdu id: PM8_1\nmodel: PM8i-20\ntemperature: 31.5 C\n",
+            "/power_management/pdus/PM8_1/outlets": self.outlet_table(),
+            "/access/PM8_1/outlets": self.outlet_table(),
+        }
+
+    def paths(self) -> set[str]:
+        base = {"/", "/system", "/system/usage", "/power_management", "/access/PM8_1", "/ports"}
+        return base | set(self.views())
+
+
+def prompt(cwd: str) -> str:
+    leaf = cwd.rstrip("/").split("/")[-1] or "/"
+    return f"--:- {leaf} cli-> "
+
+
+async def run_session(process: asyncssh.SSHServerProcess, acs: FakeAcs) -> None:
+    cwd = "/"
+    process.stdout.write("Welcome to ACS6000 acs6048-lab.\r\nType help for more information\r\n")
+    process.stdout.write(prompt(cwd))
+    try:
+        async for line in process.stdin:
+            cmd = line.strip()
+            process.stdout.write(cmd + "\r\n")  # echo
+            if cmd == "exit":
+                break
+            cwd, out = acs.handle(cwd, cmd)
+            lines = out.splitlines()
+            if acs.paginate and len(lines) > 30:
+                process.stdout.write("\r\n".join(lines[:30]) + "\r\n--More--")
+                await process.stdin.read(1)
+                process.stdout.write("\r        \r")
+                lines = lines[30:]
+            if lines:
+                process.stdout.write("\x1b[0m" + "\r\n".join(lines) + "\r\n")
+            process.stdout.write(prompt(cwd))
+    except (asyncssh.BreakReceived, asyncssh.TerminalSizeChanged, asyncssh.ConnectionLost):
+        pass
+    process.exit(0)
+
+
+class _Server(asyncssh.SSHServer):
+    def begin_auth(self, username: str) -> bool:
+        return True
+
+    def password_auth_supported(self) -> bool:
+        return True
+
+    def validate_password(self, username: str, password: str) -> bool:
+        return username == "admin" and password == "avocent"
+
+
+async def start(port: int = 0, acs: FakeAcs | None = None) -> tuple[Any, FakeAcs, int]:
+    acs = acs or FakeAcs()
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    server = await asyncssh.create_server(
+        _Server,
+        "127.0.0.1",
+        port,
+        server_host_keys=[key],
+        process_factory=lambda p: run_session(p, acs),
+        line_editor=False,
+    )
+    bound = server.sockets[0].getsockname()[1]
+    return server, acs, bound
+
+
+if __name__ == "__main__":
+    async def _main() -> None:
+        _, _, p = await start(8022)
+        print(f"Fake ACS listening on 127.0.0.1:{p} (admin / avocent)")
+        await asyncio.Event().wait()
+
+    asyncio.run(_main())

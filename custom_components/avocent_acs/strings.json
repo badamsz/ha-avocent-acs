@@ -1,0 +1,65 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to an Avocent ACS 6000",
+        "description": "Home Assistant logs in over SSH and drives the ACS CLI. Use an account that lands in the CLI (e.g. admin). The host key is pinned on first connect.",
+        "data": {
+          "host": "Host",
+          "port": "SSH port",
+          "username": "Username",
+          "password": "Password",
+          "legacy_algorithms": "Allow legacy SSH algorithms (older firmware)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate {host}",
+        "description": "Login failed or the SSH host key changed (previously pinned: {fingerprint}). Re-entering credentials will pin the key the ACS presents now, so only continue if you expected a change (e.g. after a firmware reflash).",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect over SSH or reach the CLI prompt. If the firmware is old, try enabling legacy SSH algorithms.",
+      "invalid_auth": "Username or password rejected.",
+      "unknown": "Unexpected error, see the logs."
+    },
+    "abort": {
+      "already_configured": "This console server is already configured.",
+      "reauth_successful": "Re-authentication successful."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "scan_interval": "Polling interval (seconds)",
+          "legacy_algorithms": "Allow legacy SSH algorithms (older firmware)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "power_supply": { "name": "Power supply {number}" }
+    },
+    "sensor": {
+      "last_boot": { "name": "Last boot" },
+      "firmware": { "name": "Firmware" },
+      "memory_used": { "name": "Memory used" },
+      "active_sessions": { "name": "Active sessions" },
+      "ports_in_use": { "name": "Ports in use" },
+      "serial_port": {
+        "name": "{name}",
+        "state": {
+          "idle": "Idle",
+          "in_use": "In use",
+          "disabled": "Disabled",
+          "unknown": "Unknown"
+        }
+      }
+    }
+  }
+}
