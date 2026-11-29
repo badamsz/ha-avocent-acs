@@ -27,6 +27,20 @@ power supply #1: on
 power supply #2: off
 """
 
+# Verbatim from a real ACS6048 on firmware 3.9.0.4 (serial changed).
+SYSTEM_INFO_39 = """\
+serial number: 0520999999
+type: ACS6048 with auxiliary port and dual power supply
+bootcode: 2.0.2.4 (Jan 30 2013 - 05:28:03)
+firmware: 3.9.0.4 (Aug 5 2021 - 13:32:26)
+booted from: hardware
+power supply 1: on
+power supply 2: on
+cpu: 440EPX
+revision: 24.208 (pvr 2162 18d0)
+bogomips: 1066.66
+"""
+
 USAGE_MEMORY = """\
 Memory Type     Total (kB)   Used (kB)  Free (kB)
 =============== ============ ========== ==========
@@ -67,6 +81,7 @@ class FakeAcs:
         self.paginate = True
         self.cli_command = "CLI"
         self.other_cli_command: str | None = None
+        self.system_info = SYSTEM_INFO
 
     def serial_ports(self) -> str:
         rows = []
@@ -133,7 +148,7 @@ class FakeAcs:
 
     def views(self) -> dict[str, str]:
         return {
-            "/system/information": SYSTEM_INFO,
+            "/system/information": self.system_info,
             "/system/usage/memory": USAGE_MEMORY,
             "/active_sessions": SESSIONS,
             "/ports/serial_ports": self.serial_ports(),
@@ -176,10 +191,12 @@ async def run_session(process: asyncssh.SSHServerProcess, acs: FakeAcs) -> None:
                 buf = ""
                 while True:
                     ch = await process.stdin.read(1)
-                    if not ch or ch == "\x04":
+                    if not ch:
                         break
                     if ch == "\n":
                         word = buf.strip().split(" ")[0]
+                        if word == "quit":
+                            break
                         process.stdout.write(f"\r\n Keyword [{word}] is invalid.\r\ncli>" if word else "\r\ncli>")
                         buf = ""
                     else:

@@ -153,3 +153,18 @@ async def test_root_shell_only_other_cli_gives_clear_error():
     msg = str(exc.value)
     assert "cli>" in msg and "admin" in msg
     server.close()
+
+
+async def test_real_39_firmware_system_info():
+    server, state, port = await mock_acs.start()
+    state.system_info = mock_acs.SYSTEM_INFO_39
+    state.cli_command, state.other_cli_command = "cli", "CLI"
+    c = acs_client.AcsClient("127.0.0.1", "root", "avocent", port, command_timeout=5)
+    data = await c.fetch_all()
+    assert data.system["firmware"].startswith("3.9.0.4")
+    assert data.system["power_supply_1"] == "on"
+    assert data.system["power_supply_2"] == "on"
+    assert data.system["serial_number"] == "0520999999"
+    assert parsers.parse_uptime(data.system.get("uptime")) is None
+    await c.close()
+    server.close()

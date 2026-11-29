@@ -198,9 +198,9 @@ class AcsClient:
             if CLI_PROMPT_RE.search(last):
                 return
             if OTHER_CLI_PROMPT_RE.search(last):
-                # Wrong CLI: leave it (Ctrl-D) and try the next one.
+                # Wrong CLI: leave it ("quit") and try the next one.
                 tried.append(f"{cmd} -> {last.strip()!r}")
-                self._proc.stdin.write("\x04")
+                self._proc.stdin.write("quit\n")
                 try:
                     await self._read_until_prompt(allow_shell=True)
                 except asyncio.TimeoutError as err:

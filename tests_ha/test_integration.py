@@ -123,3 +123,36 @@ async def test_host_key_change_triggers_reauth(hass: HomeAssistant, fake_acs):
     res = await hass.config_entries.flow.async_configure(flow["flow_id"], {"username": "admin", "password": "avocent"})
     assert res["type"] is FlowResultType.ABORT and res["reason"] == "reauth_successful"
     assert entry.data[CONF_FINGERPRINT] != "SHA256:old"
+
+
+async def test_real_39_firmware_as_root(hass: HomeAssistant, fake_acs):
+    """Matches the user's ACS6048: root login, two CLIs, 3.9 system info."""
+    state, port = fake_acs
+    state.system_info = mock_acs.SYSTEM_INFO_39
+    state.cli_command, state.other_cli_command = "cli", "CLI"
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": "127.0.0.1", "port": port, "username": "root", "password": "avocent"}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY, result
+    assert result["title"] == "ACS6048"
+    await hass.async_block_till_done()
+    entry = result["result"]
+    reg = er.async_get(hass)
+    ids = {e.unique_id: e.entity_id for e in er.async_entries_for_config_entry(reg, entry.entry_id)}
+    assert hass.states.get(ids["0520999999_firmware"]).state == "3.9.0.4"
+    assert hass.states.get(ids["0520999999_psu_1"]).state == STATE_ON
+    assert hass.states.get(ids["0520999999_psu_2"]).state == STATE_ON
+    assert "0520999999_last_boot" not in ids
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_cannot_connect_shows_reason(hass: HomeAssistant, fake_acs):
+    state, port = fake_acs
+    state.cli_command, state.other_cli_command = "nope", "CLI"
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": "127.0.0.1", "port": port, "username": "root", "password": "avocent"}
+    )
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert "cli>" in result["description_placeholders"]["error"]

@@ -81,7 +81,11 @@ class AcsConfigFlow(ConfigFlow, domain=DOMAIN):
                 unique = info.get("serial_number") or user_input[CONF_HOST]
                 await self.async_set_unique_id(unique)
                 self._abort_if_unique_id_configured(updates={CONF_HOST: user_input[CONF_HOST]})
-                title = info.get("name") or info.get("type") or user_input[CONF_HOST]
+                title = (
+                    info.get("name")
+                    or (info.get("type") or "").split(" ")[0]
+                    or user_input[CONF_HOST]
+                )
                 return self.async_create_entry(
                     title=title,
                     data={**user_input, CONF_FINGERPRINT: fingerprint},

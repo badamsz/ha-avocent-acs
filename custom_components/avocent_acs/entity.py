@@ -25,11 +25,11 @@ class AcsEntity(CoordinatorEntity[AcsCoordinator]):
             identifiers={(DOMAIN, self._base_id)},
             name=sysinfo.get("name") or coordinator.config_entry.title,
             manufacturer="Vertiv / Avocent",
-            model=sysinfo.get("type") or sysinfo.get("model") or "ACS 6000",
+            model=(sysinfo.get("type") or sysinfo.get("model") or "ACS 6000").split(" ")[0],
             model_id=sysinfo.get("part_number"),
             serial_number=sysinfo.get("serial_number"),
-            sw_version=sysinfo.get("firmware") or sysinfo.get("firmware_version"),
-            hw_version=sysinfo.get("bootcode"),
+            sw_version=_version(sysinfo.get("firmware") or sysinfo.get("firmware_version")),
+            hw_version=_version(sysinfo.get("bootcode")),
             configuration_url=f"https://{coordinator.client.host}/",
         )
 
@@ -64,3 +64,8 @@ class AcsPduEntity(CoordinatorEntity[AcsCoordinator]):
     @property
     def available(self) -> bool:
         return super().available and self.pdu is not None
+
+
+def _version(value: str | None) -> str | None:
+    """'3.9.0.4 (Aug 5 2021 - 13:32:26)' -> '3.9.0.4'."""
+    return value.split(" (")[0].strip() if value else None

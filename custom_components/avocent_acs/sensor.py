@@ -44,11 +44,12 @@ async def async_setup_entry(
     coordinator = entry.runtime_data
     data = coordinator.data
     entities: list[SensorEntity] = [
-        LastBootSensor(coordinator),
         FirmwareSensor(coordinator),
         ActiveSessionsSensor(coordinator),
         PortsInUseSensor(coordinator),
     ]
+    if parsers.parse_uptime(data.system.get("uptime")) is not None:
+        entities.append(LastBootSensor(coordinator))
     if data.usage.get("memory_used_pct") is not None:
         entities.append(MemorySensor(coordinator))
     entities += [PortSensor(coordinator, num) for num in sorted(data.ports)]
@@ -94,7 +95,8 @@ class FirmwareSensor(AcsEntity, SensorEntity):
     @property
     def native_value(self) -> str | None:
         s = self.coordinator.data.system
-        return s.get("firmware") or s.get("firmware_version")
+        value = s.get("firmware") or s.get("firmware_version")
+        return value.split(" (")[0].strip() if value else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
