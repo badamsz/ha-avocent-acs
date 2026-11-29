@@ -46,6 +46,10 @@ class _OutletBase(AcsPduEntity):
     def _label(self) -> str:
         outlet = self.coordinator.data.pdus[self.pdu_id]["outlets"][self.number]
         name = outlet.get("name") or ""
+        # Cyclades/Avocent PDUs append "_<n>" to outlet names (USW-AGG_2); drop it.
+        suffix = f"_{self.number}"
+        if name.endswith(suffix) and len(name) > len(suffix):
+            name = name[: -len(suffix)]
         default = not name or name.lower() in (f"outlet{self.number}", f"outlet {self.number}")
         return f"Outlet {self.number}" if default else f"Outlet {self.number} ({name})"
 

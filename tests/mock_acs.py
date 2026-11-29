@@ -8,6 +8,9 @@ password "avocent").
 from __future__ import annotations
 
 import asyncio
+import json
+import re
+from pathlib import Path
 from typing import Any
 
 import asyncssh
@@ -71,10 +74,14 @@ PM8_1        47           PM8i-20        Avocent  8        3.2          690
 """
 
 
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
 class FakeAcs:
     """State shared by all sessions."""
 
     def __init__(self) -> None:
+        self.profile = "guide"
         self.outlets = {i: (f"outlet{i}" if i != 1 else "nas", i % 2 == 1) for i in range(1, 9)}
         self.locked: set[int] = set()
         self.commands: list[tuple[str, str]] = []
@@ -133,6 +140,14 @@ class FakeAcs:
                 if p.startswith(cwd.rstrip("/") + "/") and p != cwd
             )
             return cwd, "  ".join(f"{k}/" for k in dict.fromkeys(kids))
+        if self.profile == "fw39" and verb in {"on", "off", "cycle"} and cwd.startswith("/access/PDU_"):
+            pdu = cwd.split("/")[2]
+            if not args or not args[0].isdigit() or int(args[0]) not in self.pdu_outlets[pdu]:
+                return cwd, f" Error: invalid outlet {args[0] if args else ''}"
+            n = int(args[0])
+            name, _ = self.pdu_outlets[pdu][n]
+            self.pdu_outlets[pdu][n] = (name, verb != "off")
+            return cwd, ""
         if verb in {"on", "off", "cycle"} and cwd == "/access/PM8_1":
             n = int(args[0])
             name, _ = self.outlets[n]
@@ -147,6 +162,8 @@ class FakeAcs:
         return cwd, f"Error: Invalid command: {verb}"
 
     def views(self) -> dict[str, str]:
+        if self.profile == "fw39":
+            return self.views_fw39()
         return {
             "/system/information": self.system_info,
             "/system/usage/memory": USAGE_MEMORY,
@@ -160,8 +177,59 @@ class FakeAcs:
         }
 
     def paths(self) -> set[str]:
+        views = set(self.views())
+        if self.profile == "fw39":
+            dirs = {"/"}
+            for v in views:
+                parts = v.split("/")[1:]
+                for n in range(1, len(parts) + 1):
+                    dirs.add("/" + "/".join(parts[:n]))
+            dirs |= {"/access/PDU_A", "/access/PDU_B", "/system/usage"}
+            return dirs
         base = {"/", "/system", "/system/usage", "/power_management", "/access/PM8_1", "/ports"}
-        return base | set(self.views())
+        return base | views
+
+    # --- firmware 3.9 profile: verbatim output captured from a real ACS6048 ---
+
+    def use_fw39(self) -> None:
+        self.profile = "fw39"
+        raw = json.loads((FIXTURES / "acs6048_fw39" / "views.json").read_text())
+        self.fw39 = {k: v for k, v in raw.items() if not k.endswith("[ls]")}
+        self.system_info = self.fw39["/system/information"]
+        names = re.findall(r"^\s+(\d+)\s+(\S+)\s+(on|off)\s*$",
+                           self.fw39["/power_management/pdus/PDU_A/outlets"], re.M)
+        self.pdu_outlets = {
+            "PDU_A": {int(n): (name, st == "on") for n, name, st in names},
+            "PDU_B": {n: (f"PDU_B_outlet_{n}", n <= 4) for n in range(1, 11)},
+        }
+        self.outlets = self.pdu_outlets["PDU_A"]
+        self.pdu_cli_path = "/access/{pdu}"
+
+    def _fw39_outlet_table(self, pdu: str) -> str:
+        rows = [
+            f"  {n:<6}  {name:<16}  {'on' if on else 'off':<6}"
+            for n, (name, on) in self.pdu_outlets[pdu].items()
+        ]
+        return (
+            "  outlet  name              status\n"
+            "  ======  ================  ======\n"
+            + "\n".join(rows)
+            + "\n\nType ls to see available sub-nodes.\n"
+        )
+
+    def views_fw39(self) -> dict[str, str]:
+        v = dict(self.fw39)
+        v["/system/information"] = self.system_info
+        v["/power_management/pdus/PDU_A/outlets"] = self._fw39_outlet_table("PDU_A")
+        on_b = sum(1 for _, on in self.pdu_outlets["PDU_B"].values() if on)
+        on_a = sum(1 for _, on in self.pdu_outlets["PDU_A"].values() if on)
+        v["/power_management/pdus"] = re.sub(r"10/10 ", f"{on_a}/10".ljust(6), v["/power_management/pdus"], count=1)
+        v["/power_management/pdus"] = re.sub(r"4/10  ", f"{on_b}/10".ljust(6), v["/power_management/pdus"], count=1)
+        for leaf in ("overview", "current", "voltage", "environment", "power_consumption", "energy_consumption"):
+            a = v[f"/power_management/pdus/PDU_A/{leaf}"]
+            v[f"/power_management/pdus/PDU_B/{leaf}"] = a.replace("PDU_A", "PDU_B").replace("2.9 ", "0.4 ")
+        v["/power_management/pdus/PDU_B/outlets"] = self._fw39_outlet_table("PDU_B")
+        return v
 
 
 def prompt(cwd: str) -> str:

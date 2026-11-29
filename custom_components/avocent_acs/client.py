@@ -123,6 +123,7 @@ class AcsClient:
         self._proc: asyncssh.SSHClientProcess | None = None
         self._lock = asyncio.Lock()
         self._cwd: str | None = None
+        self._local_ip: str | None = None
 
     # ------------------------------------------------------------------ connect
 
@@ -155,6 +156,8 @@ class AcsClient:
         except (OSError, asyncssh.Error, asyncio.TimeoutError) as err:
             raise AcsConnectionError(f"Cannot connect to {self.host}: {err}") from err
 
+        sock = self._conn.get_extra_info("sockname")
+        self._local_ip = sock[0] if sock else None
         key = self._conn.get_server_host_key()
         seen = key.get_fingerprint("sha256") if key else ""
         if self.fingerprint and seen != self.fingerprint:
@@ -349,7 +352,11 @@ class AcsClient:
             _LOGGER.debug("Usage not available: %s", err)
 
         try:
-            data.sessions = parsers.parse_table(await self.show("/active_sessions"))
+            data.sessions = [
+                sess
+                for sess in parsers.parse_table(await self.show("/active_sessions"))
+                if not self._is_own_session(sess)
+            ]
         except AcsCommandError as err:
             _LOGGER.debug("Active sessions not available: %s", err)
 
@@ -361,6 +368,11 @@ class AcsClient:
             _LOGGER.debug("Power management not available: %s", err)
 
         return data
+
+    def _is_own_session(self, sess: dict[str, str]) -> bool:
+        ip = parsers.find_col(sess, "client_ip")
+        user = parsers.find_col(sess, "user")
+        return bool(self._local_ip) and ip == self._local_ip and user == self.username
 
     async def _fetch_usage(self) -> dict[str, Any]:
         usage: dict[str, Any] = {}
@@ -398,14 +410,17 @@ class AcsClient:
         try:
             for row in parsers.parse_table(await self.show("/access")):
                 name = parsers.find_col(row, "name")
-                port_raw = parsers.find_col(row, "port")
+                port_raw = (parsers.find_col(row, "port") or "").strip()
                 status = parsers.find_col(row, "status")
-                num = parsers.parse_number(port_raw)
-                target = None
-                if num is not None and int(num) in ports:
-                    target = ports[int(num)]
-                else:
-                    target = next((p for p in ports.values() if p["name"] == name), None)
+                kind = (row.get("type") or "").lower()
+                # PDUs appear here too (port "1/1", status "10/10"); skip them.
+                if not re.fullmatch(r"\d+", port_raw) or (kind and kind != "serial"):
+                    continue
+                target = ports.get(int(port_raw)) or next(
+                    (p for p in ports.values() if p["name"] == name), None
+                )
+                if target is not None and target.get("profile") == "power":
+                    continue
                 if target is not None:
                     target["status"] = status
                     target["access_name"] = name
@@ -429,21 +444,40 @@ class AcsClient:
             pdu = parsers.interpret_pdu_row(row)
             if not pdu["id"] or not SAFE_ID_RE.match(pdu["id"]):
                 continue
-            # Per-PDU details (some firmware puts readings here instead).
+            base = f"/power_management/pdus/{pdu['id']}"
+            # Firmware 3.x: overview has current/voltage/power/pf/energy for the PDU.
             try:
-                details = parsers.parse_kv(
-                    await self.show(f"/power_management/pdus/{pdu['id']}")
+                overview = parsers.parse_table(await self.show(f"{base}/overview"))
+                pdu_row = next(
+                    (r for r in overview if (r.get("scope") or "").lower() == "pdu"),
+                    overview[0] if overview else None,
                 )
-                pdu["details"] = details
-                for key, val in details.items():
-                    num = parsers.parse_number(val)
-                    if num is None:
-                        continue
-                    for reading in ("current", "power", "voltage", "temperature", "energy"):
-                        if reading in key and reading not in pdu["readings"]:
-                            pdu["readings"][reading] = num
+                if pdu_row:
+                    pdu["readings"].update(parsers.readings_from_row(pdu_row))
+                    pdu["alarm"] = pdu_row.get("alarm") or pdu["alarm"]
+                pdu["overview"] = overview
             except AcsCommandError:
-                pdu["details"] = {}
+                # Older layout: key/value details on the PDU node itself.
+                try:
+                    details = parsers.parse_kv(await self.show(base))
+                    for key, val in details.items():
+                        reading = parsers.READING_KEYS.get(key)
+                        num = parsers.parse_number(val)
+                        if reading and num is not None:
+                            pdu["readings"].setdefault(reading, num)
+                except AcsCommandError:
+                    pass
+            try:
+                env = parsers.parse_table(await self.show(f"{base}/environment"))
+                pdu["environment"] = env
+                for env_row in env:
+                    label = f"{env_row.get('name', '')} {env_row.get('type', '')}".lower()
+                    if "temp" in label and "temperature" not in pdu["readings"]:
+                        temp = parsers.parse_temperature(env_row.get("value"))
+                        if temp is not None:
+                            pdu["readings"]["temperature"] = temp
+            except AcsCommandError:
+                pdu["environment"] = []
             pdu["outlets"] = await self._fetch_outlets(pdu["id"])
             pdus[pdu["id"]] = pdu
         return pdus
@@ -509,11 +543,12 @@ class AcsClient:
                 pid = parsers.interpret_pdu_row(row)["id"]
                 if pid and SAFE_ID_RE.match(pid):
                     paths += [
-                        f"/power_management/pdus/{pid}",
-                        f"/power_management/pdus/{pid}/outlets",
-                        f"/access/{pid}",
-                        f"/access/{pid}/outlets",
-                    ]
+                        f"/power_management/pdus/{pid}/{leaf}"
+                        for leaf in (
+                            "overview", "outlets", "current", "voltage",
+                            "power_consumption", "energy_consumption", "environment",
+                        )
+                    ] + [f"/access/{pid}"]
         except AcsCommandError:
             pass
         for path in paths:

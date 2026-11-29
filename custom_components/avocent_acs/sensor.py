@@ -35,6 +35,7 @@ PDU_READINGS: dict[str, tuple[str, SensorDeviceClass, str, SensorStateClass]] = 
     "voltage": ("Voltage", SensorDeviceClass.VOLTAGE, UnitOfElectricPotential.VOLT, SensorStateClass.MEASUREMENT),
     "temperature": ("Temperature", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS, SensorStateClass.MEASUREMENT),
     "energy": ("Energy", SensorDeviceClass.ENERGY, UnitOfEnergy.KILO_WATT_HOUR, SensorStateClass.TOTAL_INCREASING),
+    "power_factor": ("Power factor", SensorDeviceClass.POWER_FACTOR, None, SensorStateClass.MEASUREMENT),
 }
 
 
@@ -156,6 +157,17 @@ class PortsInUseSensor(AcsEntity, SensorEntity):
         }
 
 
+def _is_default_port_name(name: str, number: int) -> bool:
+    """ACS default target names: empty, ttySn, or <prefix>-p-<n> (e.g. 22-4f-6e-p-3)."""
+    lowered = name.lower()
+    return (
+        not name
+        or lowered.startswith("ttys")
+        or lowered.endswith(f"-p-{number}")
+        or "-p-" in lowered and lowered.rsplit("-p-", 1)[1].isdigit()
+    )
+
+
 def _port_state(port: dict[str, Any]) -> str:
     status = (port.get("status") or "").strip().lower().replace("-", "_").replace(" ", "_")
     if status in ("idle", "in_use"):
@@ -179,13 +191,13 @@ class PortSensor(AcsEntity, SensorEntity):
         self.number = number
         port = coordinator.data.ports[number]
         name = port.get("name") or ""
-        # Default names are like ttyS5 / ACS6048-xxxx-p-5; label those by number.
-        if not name or name.lower().startswith("ttys") or "-p-" in name:
+        default_name = _is_default_port_name(name, number)
+        if default_name:
             self._attr_translation_placeholders = {"name": f"Port {number}"}
         else:
             self._attr_translation_placeholders = {"name": f"Port {number} ({name})"}
-        # Only CAS console ports are interesting by default; the rest can be enabled.
-        self._attr_entity_registry_enabled_default = port.get("profile") == "cas"
+        # Console ports you've named are enabled; unnamed/default ones can be enabled by hand.
+        self._attr_entity_registry_enabled_default = port.get("profile") == "cas" and not default_name
 
     @property
     def _port(self) -> dict[str, Any] | None:
@@ -225,6 +237,19 @@ class PduReadingSensor(AcsPduEntity, SensorEntity):
     @property
     def native_value(self) -> float | None:
         return (self.pdu or {}).get("readings", {}).get(self.reading)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self.reading != "current":
+            return None
+        pdu = self.pdu or {}
+        return {
+            "status": pdu.get("status"),
+            "alarm": pdu.get("alarm"),
+            "outlets_on": pdu.get("outlets_on"),
+            "outlet_count": pdu.get("outlet_count"),
+            "position": pdu.get("port"),
+        }
 
 
 class OutletReadingSensor(AcsPduEntity, SensorEntity):

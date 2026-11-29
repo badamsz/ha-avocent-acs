@@ -273,31 +273,69 @@ def _lock_state(value: str | None) -> bool | None:
     return None
 
 
-def interpret_pdu_row(row: dict[str, str]) -> dict[str, Any]:
-    """Normalize a row of the ``/power_management/pdus`` table."""
-    pdu_id = find_col(row, "pdu_id", "pdu", "id", "name", "col0") or ""
-    readings: dict[str, float] = {}
+READING_KEYS: dict[str, str] = {
+    # normalized column -> reading
+    "current_a": "current", "current": "current", "value_a": "current",
+    "power_w": "power", "power": "power", "value_w": "power",
+    "voltage_v": "voltage", "voltage": "voltage", "value_v": "voltage",
+    "energy_kwh": "energy", "energy": "energy", "value_kwh": "energy",
+    "power_factor": "power_factor",
+    "temperature": "temperature", "temperature_c": "temperature",
+}
+CELSIUS_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*C\b")
+
+
+def readings_from_row(row: dict[str, str]) -> dict[str, float]:
+    """Map known reading columns to numbers, skipping ``n/a``."""
+    out: dict[str, float] = {}
     for key, val in row.items():
-        num = parse_number(val)
-        if num is None:
+        reading = READING_KEYS.get(key)
+        if reading is None:
             continue
-        if "current" in key or key.endswith("_a") or key == "a":
-            readings.setdefault("current", num)
-        elif "power" in key or key.endswith("_w") or key == "w":
-            readings.setdefault("power", num)
-        elif "volt" in key or key.endswith("_v"):
-            readings.setdefault("voltage", num)
-        elif "temp" in key:
-            readings.setdefault("temperature", num)
-        elif "energy" in key or "kwh" in key:
-            readings.setdefault("energy", num)
-    outlets_raw = find_col(row, "outlets", "number_of_outlets")
+        num = parse_number(val)
+        if num is not None:
+            out.setdefault(reading, num)
+    return out
+
+
+def parse_temperature(value: str | None) -> float | None:
+    """``35.0C (94.5F)`` -> 35.0 (Celsius); plain numbers pass through."""
+    if not value:
+        return None
+    match = CELSIUS_RE.search(value)
+    if match:
+        return float(match.group(1))
+    if "F" in value.upper():
+        num = parse_number(value)
+        return round((num - 32) * 5 / 9, 1) if num is not None else None
+    return parse_number(value)
+
+
+def interpret_pdu_row(row: dict[str, str]) -> dict[str, Any]:
+    """Normalize a row of the ``/power_management/pdus`` table.
+
+    Firmware 3.9 columns: pdu id, vendor, model, position (``ttyS1/1``),
+    status (``on line``), outlets (on/total) (``10/10``), current (a),
+    power (w), alarm.
+    """
+    pdu_id = find_col(row, "pdu_id", "pdu", "id", "name", "col0") or ""
+    outlets_raw = row.get("outlets_on_total") or find_col(row, "outlets", "number_of_outlets")
+    outlet_count = outlets_on = None
+    if outlets_raw:
+        nums = re.findall(r"\d+", outlets_raw)
+        if "/" in outlets_raw and len(nums) >= 2:
+            outlets_on, outlet_count = int(nums[0]), int(nums[1])
+        elif nums:
+            outlet_count = int(nums[0])
     return {
         "id": pdu_id.strip(),
-        "port": find_col(row, "serial_port", "port"),
+        "port": find_col(row, "position", "serial_port", "port"),
         "model": find_col(row, "model"),
         "vendor": find_col(row, "vendor", "manufacturer"),
-        "outlet_count": int(parse_number(outlets_raw)) if parse_number(outlets_raw) else None,
-        "readings": readings,
+        "status": row.get("status"),
+        "alarm": row.get("alarm"),
+        "outlet_count": outlet_count,
+        "outlets_on": outlets_on,
+        "readings": readings_from_row(row),
         "raw": row,
     }

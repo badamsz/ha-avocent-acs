@@ -128,7 +128,7 @@ async def test_host_key_change_triggers_reauth(hass: HomeAssistant, fake_acs):
 async def test_real_39_firmware_as_root(hass: HomeAssistant, fake_acs):
     """Matches the user's ACS6048: root login, two CLIs, 3.9 system info."""
     state, port = fake_acs
-    state.system_info = mock_acs.SYSTEM_INFO_39
+    state.use_fw39()
     state.cli_command, state.other_cli_command = "cli", "CLI"
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
     result = await hass.config_entries.flow.async_configure(
@@ -144,6 +144,36 @@ async def test_real_39_firmware_as_root(hass: HomeAssistant, fake_acs):
     assert hass.states.get(ids["0520999999_psu_1"]).state == STATE_ON
     assert hass.states.get(ids["0520999999_psu_2"]).state == STATE_ON
     assert "0520999999_last_boot" not in ids
+
+    def st(uid):
+        return hass.states.get(ids[uid])
+
+    # PDUs
+    assert float(st("0520999999_pdu_PDU_A_current").state) == 2.9
+    assert float(st("0520999999_pdu_PDU_A_voltage").state) == 120
+    assert float(st("0520999999_pdu_PDU_A_temperature").state) == 35.0
+    assert "0520999999_pdu_PDU_A_power" not in ids  # n/a on this PDU
+    assert st("0520999999_pdu_PDU_A_alarm").state == STATE_OFF
+    assert st("0520999999_pdu_PDU_A_current").attributes["outlets_on"] == 10
+    sw = st("0520999999_pdu_PDU_A_outlet_6")
+    assert sw.state == STATE_ON
+    assert sw.attributes["friendly_name"] == "PDU_A Outlet 6 (UDM_Pro)"
+    assert "0520999999_pdu_PDU_A_outlet_6_lock" not in ids  # PM10i reports no lock column
+
+    # Ports: PDUs in /access must not leak into serial ports
+    assert reg.async_get(ids["0520999999_port_1"]).disabled_by is not None  # power port
+    assert st("0520999999_port_4").state == "idle"
+    assert "OPNsense" in st("0520999999_port_4").attributes["friendly_name"]
+    assert reg.async_get(ids["0520999999_port_3"]).disabled_by is not None  # default name
+    assert st("0520999999_active_sessions").state == "2"
+
+    # Switching an outlet on PDU_B goes through /access/PDU_B
+    b7 = ids["0520999999_pdu_PDU_B_outlet_7"]
+    assert hass.states.get(b7).state == STATE_OFF
+    await hass.services.async_call("switch", "turn_on", {"entity_id": b7}, blocking=True)
+    await hass.async_block_till_done()
+    assert state.pdu_outlets["PDU_B"][7][1] is True
+    assert hass.states.get(b7).state == STATE_ON
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
